@@ -64,7 +64,7 @@ def run(force: bool = False):
     subject = f"Моніторинг новобудов Тернопіль — звіт {report_data['report_date']}"
     notify.send_email(subject, text)
 
-    sheets.write_bot_state(last_report_text=text, last_report_at=datetime.datetime.now(KYIV).isoformat())
+    sheets.write_bot_state(report_text=text, sent_at=datetime.datetime.now(KYIV).isoformat())
     print("Report sent.")
 
 

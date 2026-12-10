@@ -64,16 +64,16 @@ def handle_report(chat_id):
         send_message(chat_id, "Ця команда лише для адміністратора.")
         return
     state = sheets.read_bot_state()
-    last_at = state.get("last_report_at")
+    sent_at = state.get("sent_at")
     is_fresh = False
-    if last_at:
+    if sent_at:
         try:
-            age = datetime.datetime.now(KYIV) - datetime.datetime.fromisoformat(last_at)
+            age = datetime.datetime.now(KYIV) - datetime.datetime.fromisoformat(sent_at)
             is_fresh = age < datetime.timedelta(hours=CACHE_FRESH_HOURS)
         except ValueError:
             pass
     if is_fresh:
-        send_message(chat_id, state.get("last_report_text", "Кеш порожній."))
+        send_message(chat_id, state.get("report_text", "Кеш порожній."))
     else:
         send_message(chat_id, "⏳ Останній звіт застарів. Збираю свіжі дані, це займе кілька хвилин...")
         trigger_report_workflow()
@@ -87,7 +87,7 @@ def handle_status(chat_id):
     state = sheets.read_bot_state()
     send_message(chat_id, (
         f"Час звіту: {settings['hour']}:00 (Київ)\n"
-        f"Останній звіт: {state.get('last_report_at', 'ще не було')}\n"
+        f"Останній звіт: {state.get('sent_at', 'ще не було')}\n"
         f"Джерела даних безкоштовні, без обмежень квоти."
     ))
 
