@@ -1,46 +1,47 @@
-"""Telegram webhook for the bot's slash commands (/start /help /report /status).
-Deployed separately from the report job (see render.yaml) because it needs to answer
-instantly and stay reachable 24/7 - the daily report itself still runs via GitHub Actions.
-
-/report triggers the SAME report.py used by the scheduled job (via GitHub's workflow_dispatch
-API) rather than reimplementing report generation here, so there is exactly one place that
-knows how to build a report.
+"""Telegram slash-command handling via polling, run every 5 minutes by
+.github/workflows/commands.yml - the free alternative to a webhook + always-on host.
+One run = one short getUpdates call, answer anything new, save the offset, exit.
+Response latency is therefore up to ~5 minutes, not instant - acceptable for an internal tool,
+and it means the whole bot can live on GitHub alone with no third-party hosting account.
 """
 import datetime
 import os
-import sys
 import zoneinfo
 
 import requests
-from flask import Flask, request
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from bot import sheets  # noqa: E402
-
-app = Flask(__name__)
-
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_ADMIN_CHAT_ID = os.environ["TELEGRAM_ADMIN_CHAT_ID"]
-GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]          # PAT with "Actions: write" on the repo
-GITHUB_REPO = os.environ["GITHUB_REPO"]            # "your-account/ternopil-pricing-bot"
-GITHUB_WORKFLOW_FILE = os.environ.get("GITHUB_WORKFLOW_FILE", "report.yml")
+from . import config, sheets
 
 KYIV = zoneinfo.ZoneInfo("Europe/Kyiv")
 CACHE_FRESH_HOURS = 12
 
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")  # "owner/repo", auto-provided by Actions
+
 
 def send_message(chat_id, text):
     requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+        f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage",
         json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
         timeout=15,
     )
 
 
+def get_updates(offset: int) -> list[dict]:
+    resp = requests.get(
+        f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/getUpdates",
+        params={"offset": offset, "timeout": 0},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.json().get("result", [])
+
+
 def trigger_report_workflow():
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/{GITHUB_WORKFLOW_FILE}/dispatches"
+    if not (GITHUB_TOKEN and GITHUB_REPOSITORY):
+        return
     requests.post(
-        url,
+        f"https://api.github.com/repos/{GITHUB_REPOSITORY}/actions/workflows/report.yml/dispatches",
         headers={"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"},
         json={"ref": "main"},
         timeout=15,
@@ -48,7 +49,7 @@ def trigger_report_workflow():
 
 
 def is_admin(chat_id) -> bool:
-    return str(chat_id) == str(TELEGRAM_ADMIN_CHAT_ID)
+    return str(chat_id) == str(config.TELEGRAM_ADMIN_CHAT_ID)
 
 
 def handle_start(chat_id):
@@ -92,30 +93,35 @@ def handle_status(chat_id):
     ))
 
 
-@app.post("/telegram-webhook")
-def telegram_webhook():
-    update = request.get_json(force=True, silent=True) or {}
-    message = update.get("message", {})
-    text = (message.get("text") or "").strip()
-    chat_id = message.get("chat", {}).get("id")
-    if not chat_id or not text:
-        return "ok"
+def run():
+    state = sheets.read_bot_state()
+    try:
+        last_update_id = int(state.get("last_update_id") or 0)
+    except ValueError:
+        last_update_id = 0
 
-    if text.startswith("/start"):
-        handle_start(chat_id)
-    elif text.startswith("/help"):
-        handle_help(chat_id)
-    elif text.startswith("/report"):
-        handle_report(chat_id)
-    elif text.startswith("/status"):
-        handle_status(chat_id)
-    return "ok"
+    updates = get_updates(offset=last_update_id + 1)
+    if not updates:
+        print("No new updates.")
+        return
 
+    for update in updates:
+        message = update.get("message", {})
+        text = (message.get("text") or "").strip()
+        chat_id = message.get("chat", {}).get("id")
+        if chat_id and text:
+            if text.startswith("/start"):
+                handle_start(chat_id)
+            elif text.startswith("/help"):
+                handle_help(chat_id)
+            elif text.startswith("/report"):
+                handle_report(chat_id)
+            elif text.startswith("/status"):
+                handle_status(chat_id)
 
-@app.get("/")
-def health():
-    return "ok"
+    sheets.write_bot_state(last_update_id=max(u["update_id"] for u in updates))
+    print(f"Processed {len(updates)} update(s).")
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    run()
